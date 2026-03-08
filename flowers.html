@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Flower Field</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0a0d14; overflow: hidden; }
+  canvas { display: block; }
+  #hint {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: #2a3040; font-family: Georgia, serif; font-size: 11px;
+    letter-spacing: 0.18em; pointer-events: none;
+  }
+  
+  
+  
+</style>
+</head>
+<body>
+<div id="hint">left-drag orbit · right-drag pan · scroll zoom · WASD fly</div>
+
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ── Renderer ─────────────────────────────────────────────────────────────────
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+// no fog
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.01, 200);
+camera.position.set(0, 4, 14);
+camera.lookAt(0, 1, 0);
+
+// ── Sky gradient background ───────────────────────────────────────────────────
+scene.background = new THREE.Color(0x0a0d1a);
+
+// ── Lights ───────────────────────────────────────────────────────────────────
+const ambLight = new THREE.AmbientLight(0x203050, 1.2);
+scene.add(ambLight);
+
+const sunLight = new THREE.DirectionalLight(0xfff0cc, 2.2);
+sunLight.position.set(8, 14, 6);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.width = 2048;
+sunLight.shadow.mapSize.height = 2048;
+sunLight.shadow.camera.near = 0.5;
+sunLight.shadow.camera.far = 80;
+sunLight.shadow.camera.left = -30;
+sunLight.shadow.camera.right = 30;
+sunLight.shadow.camera.top = 30;
+sunLight.shadow.camera.bottom = -30;
+scene.add(sunLight);
+
+// soft fill
+const fillLight = new THREE.DirectionalLight(0x4488ff, 0.6);
+fillLight.position.set(-5, 3, -8);
+scene.add(fillLight);
+
+// ── Ground ───────────────────────────────────────────────────────────────────
+const groundGeo = new THREE.PlaneGeometry(80, 80, 60, 60);
+// gentle terrain undulation
+const gPos = groundGeo.attributes.position;
+for (let i = 0; i < gPos.count; i++) {
+  const x = gPos.getX(i), z = gPos.getY(i); // plane before rotation
+  const h = 0.15 * Math.sin(x * 0.3) * Math.cos(z * 0.25)
+          + 0.08 * Math.sin(x * 0.7 + 1.2) * Math.sin(z * 0.5)
+          + 0.04 * Math.sin(x * 1.5) * Math.cos(z * 1.3);
+  gPos.setZ(i, h);
+}
+groundGeo.computeVertexNormals();
+const groundMat = new THREE.MeshLambertMaterial({ color: 0x0a1a08 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// ── Grass blades ─────────────────────────────────────────────────────────────
+function makeGrassBlade() {
+  const geo = new THREE.BufferGeometry();
+  const h = 0.18 + Math.random() * 0.25;
+  const lean = (Math.random() - 0.5) * 0.3;
+  const verts = new Float32Array([
+    -0.015, 0,   0,
+     0.015, 0,   0,
+    lean - 0.008, h * 0.5, 0,
+    lean + 0.008, h * 0.5, 0,
+    lean,  h,   0,
+  ]);
+  const idx = new Uint16Array([0,1,2, 1,3,2, 2,3,4]);
+  geo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  geo.setIndex(new THREE.BufferAttribute(idx, 1));
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const grassMat = new THREE.MeshLambertMaterial({ color: 0x1a4010, side: THREE.DoubleSide });
+const rng = (min, max) => min + Math.random() * (max - min);
+
+for (let i = 0; i < 3000; i++) {
+  const x = rng(-28, 28), z = rng(-28, 28);
+  const blade = new THREE.Mesh(makeGrassBlade(), grassMat);
+  blade.position.set(x, 0, z);
+  blade.rotation.y = Math.random() * Math.PI * 2;
+  scene.add(blade);
+}
+
+// ── Flower builder ────────────────────────────────────────────────────────────
+const flowerData = []; // { mesh, stemMesh, phase, speed, x, z }
+
+const petalPalettes = [
+  [0xff4488, 0xff88aa, 0xffccdd],  // pink rose
+  [0xffcc00, 0xffee44, 0xfff8aa],  // sunflower yellow
+  [0xaa44ff, 0xcc88ff, 0xeeccff],  // violet
+  [0xff6600, 0xff9944, 0xffcc88],  // orange poppy
+  [0xffffff, 0xeeeeff, 0xccddff],  // white daisy
+  [0xff2255, 0xff6677, 0xffaaaa],  // red
+  [0x44ddff, 0x88eeff, 0xccffff],  // sky blue
+];
+
+function makeFlower(palette, nPetals, scale) {
+  const group = new THREE.Group();
+
+  // Stem
+  const stemGeo = new THREE.CylinderGeometry(0.012 * scale, 0.018 * scale, scale * 1.0, 6);
+  const stemMat = new THREE.MeshLambertMaterial({ color: 0x1a4a10 });
+  const stem = new THREE.Mesh(stemGeo, stemMat);
+  stem.position.y = scale * 0.5;
+  stem.castShadow = true;
+  group.add(stem);
+
+  // Leaves (2)
+  for (let s = 0; s < 2; s++) {
+    const leafGeo = new THREE.SphereGeometry(scale * 0.18, 6, 4);
+    leafGeo.scale(1, 0.3, 0.5);
+    const leafMat = new THREE.MeshLambertMaterial({ color: 0x1a5010 });
+    const leaf = new THREE.Mesh(leafGeo, leafMat);
+    leaf.position.set(
+      Math.cos(s * Math.PI) * scale * 0.22,
+      scale * (0.3 + s * 0.15),
+      Math.sin(s * Math.PI) * scale * 0.1
+    );
+    leaf.rotation.z = (s === 0 ? 1 : -1) * 0.6;
+    group.add(leaf);
+  }
+
+  // Petals
+  const [c1, c2] = [palette[0], palette[1]];
+  for (let p = 0; p < nPetals; p++) {
+    const angle = (p / nPetals) * Math.PI * 2;
+    const petalGeo = new THREE.SphereGeometry(scale * 0.28, 8, 6);
+    petalGeo.scale(0.45, 0.22, 1.0);
+    const petalMat = new THREE.MeshPhongMaterial({
+      color: p % 2 === 0 ? c1 : c2,
+      emissive: new THREE.Color(c1).multiplyScalar(0.08),
+      shininess: 40,
+      side: THREE.DoubleSide,
+    });
+    const petal = new THREE.Mesh(petalGeo, petalMat);
+    petal.position.set(
+      Math.cos(angle) * scale * 0.32,
+      scale * 1.02,
+      Math.sin(angle) * scale * 0.32
+    );
+    petal.rotation.y = angle;
+    petal.rotation.x = 0.35;
+    petal.castShadow = true;
+    group.add(petal);
+  }
+
+  // Center
+  const centerGeo = new THREE.SphereGeometry(scale * 0.18, 10, 10);
+  const centerMat = new THREE.MeshPhongMaterial({
+    color: palette[2],
+    emissive: new THREE.Color(palette[2]).multiplyScalar(0.15),
+    shininess: 80,
+  });
+  const center = new THREE.Mesh(centerGeo, centerMat);
+  center.position.y = scale * 1.05;
+  center.castShadow = true;
+  group.add(center);
+
+  return group;
+}
+
+// Scatter flowers across field
+const FLOWER_COUNT = 220;
+for (let i = 0; i < FLOWER_COUNT; i++) {
+  const x = rng(-26, 26);
+  const z = rng(-26, 26);
+  const palette = petalPalettes[Math.floor(Math.random() * petalPalettes.length)];
+  const nPetals = [5, 6, 7, 8][Math.floor(Math.random() * 4)];
+  const scale = rng(0.55, 1.4);
+
+  const flower = makeFlower(palette, nPetals, scale);
+  flower.position.set(x, 0, z);
+  flower.rotation.y = Math.random() * Math.PI * 2;
+
+  scene.add(flower);
+  flowerData.push({
+    group: flower,
+    phase: Math.random() * Math.PI * 2,
+    speed: rng(0.6, 1.4),
+    baseRotY: flower.rotation.y,
+  });
+}
+
+// ── Fireflies / pollen particles ─────────────────────────────────────────────
+const pfCount = 300;
+const pfGeo = new THREE.BufferGeometry();
+const pfPos = new Float32Array(pfCount * 3);
+const pfPhases = new Float32Array(pfCount);
+for (let i = 0; i < pfCount; i++) {
+  pfPos[i*3]   = rng(-25, 25);
+  pfPos[i*3+1] = rng(0.3, 3.5);
+  pfPos[i*3+2] = rng(-25, 25);
+  pfPhases[i]  = Math.random() * Math.PI * 2;
+}
+pfGeo.setAttribute('position', new THREE.BufferAttribute(pfPos, 3));
+const pfMat = new THREE.PointsMaterial({
+  color: 0xffff88, size: 0.06, transparent: true, opacity: 0.6,
+  sizeAttenuation: true, blending: THREE.AdditiveBlending, depthWrite: false,
+});
+const particles = new THREE.Points(pfGeo, pfMat);
+scene.add(particles);
+
+// ── Orbit / Pan / Zoom controls ───────────────────────────────────────────────
+let isDragging = false, isPanning = false;
+let lastX = 0, lastY = 0;
+let thetaY = 0, thetaX = 0.3;
+let panX = 0, panZ = 0;
+let zoom = 14;
+const windOn = true;
+
+renderer.domElement.addEventListener('mousedown', e => {
+  if (e.button === 0) { isDragging = true; }
+  if (e.button === 2) { isPanning = true; }
+  lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('mouseup', () => { isDragging = false; isPanning = false; });
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousemove', e => {
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  if (isDragging) {
+    thetaY += dx * 0.005;
+    thetaX += dy * 0.005;
+    thetaX = Math.max(-0.1, Math.min(1.4, thetaX));
+  }
+  if (isPanning) {
+    panX -= dx * 0.03;
+    panZ += dy * 0.03;
+  }
+  lastX = e.clientX; lastY = e.clientY;
+});
+renderer.domElement.addEventListener('wheel', e => {
+  zoom *= 1 + e.deltaY * 0.001;
+  zoom = Math.max(1.5, Math.min(40, zoom));
+}, { passive: true });
+
+// WASD fly
+const keys = {};
+window.addEventListener('keydown', e => keys[e.key.toLowerCase()] = true);
+window.addEventListener('keyup',   e => keys[e.key.toLowerCase()] = false);
+
+// Buttons
+
+
+
+
+// ── Animate ───────────────────────────────────────────────────────────────────
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+  const dt = clock.getDelta ? 0.016 : 0.016;
+
+  // Wind sway on flowers
+  flowerData.forEach(f => {
+    const sway = windOn
+      ? 0.08 * Math.sin(t * f.speed + f.phase)
+      : 0.018 * Math.sin(t * f.speed * 0.5 + f.phase);
+    f.group.rotation.z = sway;
+    f.group.rotation.x = sway * 0.4;
+  });
+
+  // Pollen float
+  const pp = particles.geometry.attributes.position.array;
+  for (let i = 0; i < pfCount; i++) {
+    pp[i*3+1] += 0.003 * Math.sin(t * 0.8 + pfPhases[i]);
+    pp[i*3]   += 0.002 * Math.sin(t * 0.4 + pfPhases[i] * 1.3) * (windOn ? 4 : 1);
+    if (pp[i*3+1] > 4.0) pp[i*3+1] = 0.2;
+    if (pp[i*3] > 26) pp[i*3] = -26;
+  }
+  particles.geometry.attributes.position.needsUpdate = true;
+  pfMat.opacity = 0.5 + 0.3 * Math.sin(t * 0.5);
+
+  // WASD movement
+  const moveSpeed = 0.12;
+  const fwd = new THREE.Vector3(-Math.sin(thetaY), 0, -Math.cos(thetaY));
+  const right = new THREE.Vector3(Math.cos(thetaY), 0, -Math.sin(thetaY));
+  if (keys['w'] || keys['arrowup'])    { panX += fwd.x * moveSpeed; panZ += fwd.z * moveSpeed; }
+  if (keys['s'] || keys['arrowdown'])  { panX -= fwd.x * moveSpeed; panZ -= fwd.z * moveSpeed; }
+  if (keys['a'] || keys['arrowleft'])  { panX -= right.x * moveSpeed; panZ -= right.z * moveSpeed; }
+  if (keys['d'] || keys['arrowright']) { panX += right.x * moveSpeed; panZ += right.z * moveSpeed; }
+  // Camera
+  const cx = panX + zoom * Math.sin(thetaY) * Math.cos(thetaX);
+  const cy = Math.max(0.3, zoom * Math.sin(thetaX));
+  const cz = panZ + zoom * Math.cos(thetaY) * Math.cos(thetaX);
+  camera.position.set(cx, cy, cz);
+  camera.lookAt(panX, 0.8, panZ);
+
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
